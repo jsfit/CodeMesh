@@ -7,7 +7,7 @@
  */
 const express = require("express");
 const cors = require("cors");
-const { exec, execFile } = require("child_process");
+const { exec, execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const os = require("os");
 
@@ -115,9 +115,11 @@ function runShellCommand(command, cwd) {
 /**
  * Codex: `codex "text"` starts the interactive TUI and never exits without a TTY — bad for HTTP.
  * Use `codex exec` for one-shot, scriptable runs (see `codex exec --help`).
- * Claude: use `-p` / `--print` for non-interactive output (see `claude --help`).
+ * Stream mode: `codex exec --json` emits JSONL on stdout (forwarded as NDJSON by the bridge).
+ * Claude: `-p` / `--print`; stream: `--output-format stream-json` (+ partial chunks when supported).
  */
-function buildRunCommand(tool, prompt, cwd) {
+function buildRunCommand(tool, prompt, cwd, mode = "buffer") {
+  const stream = mode === "stream";
   const q = shellQuote(prompt);
   const workdir = cwd || process.cwd();
   const wd = shellQuote(workdir);
@@ -128,6 +130,7 @@ function buildRunCommand(tool, prompt, cwd) {
     case "codex": {
       const parts = [
         "codex exec --color never --skip-git-repo-check",
+        stream ? "--json" : "",
         `-C ${wd}`,
         codexExtra,
         "--",
@@ -136,16 +139,133 @@ function buildRunCommand(tool, prompt, cwd) {
       return parts.join(" ");
     }
     case "claude": {
-      const parts = ["claude", "-p", claudeExtra, "--", q].filter(
-        (p) => p.length > 0
-      );
-      return parts.join(" ");
+      const streamFlags = stream
+        ? "--output-format stream-json --include-partial-messages"
+        : "";
+      const parts = [
+        "claude",
+        "-p",
+        streamFlags,
+        claudeExtra,
+        "--",
+        q,
+      ].filter((p) => p.length > 0);
+      return parts.join(" ").replace(/\s+/g, " ");
     }
     case "cursor":
       return null;
     default:
       return null;
   }
+}
+
+/**
+ * Runs a shell command and streams each complete stdout line to the client as NDJSON.
+ * Codex `--json` and Claude `stream-json` emit line-delimited JSON; other text is forwarded as strings in `payload`.
+ * @param {(obj: object) => void} writeEvent
+ * @param {{ signal?: AbortSignal }} [options] - optional AbortSignal to kill the child (client disconnect)
+ */
+function runShellCommandStreaming(command, cwd, writeEvent, options = {}) {
+  const { signal } = options;
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [], {
+      cwd: cwd || process.cwd(),
+      shell: true,
+      windowsHide: true,
+      env: process.env,
+      signal,
+    });
+
+    let stderrLineBuf = "";
+    let stdoutBuf = "";
+
+    const flushStdoutChunk = (chunk) => {
+      stdoutBuf += chunk;
+      const lines = stdoutBuf.split("\n");
+      stdoutBuf = lines.pop() || "";
+      for (const line of lines) {
+        if (line.length === 0) continue;
+        let payload = line;
+        try {
+          payload = JSON.parse(line);
+        } catch {
+          /* keep raw string */
+        }
+        writeEvent({ type: "event", source: "stdout", payload });
+      }
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", flushStdoutChunk);
+    child.stderr.on("data", (c) => {
+      stderrLineBuf += c;
+      const lines = stderrLineBuf.split("\n");
+      stderrLineBuf = lines.pop() || "";
+      for (const line of lines) {
+        if (line.length === 0) continue;
+        writeEvent({ type: "event", source: "stderr", payload: line });
+      }
+    });
+
+    const timeoutMs = Number(process.env.BRIDGE_STREAM_TIMEOUT_MS) || 30 * 60 * 1000;
+    const killTimer = setTimeout(() => {
+      child.kill("SIGTERM");
+    }, timeoutMs);
+
+    const done = () => clearTimeout(killTimer);
+
+    child.on("error", (err) => {
+      done();
+      reject(err);
+    });
+
+    child.on("close", (code, sig) => {
+      done();
+      const signalName = sig || null;
+
+      if (stdoutBuf.length > 0) {
+        const raw = stdoutBuf;
+        let payload = raw;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          /* raw */
+        }
+        writeEvent({ type: "event", source: "stdout", payload });
+      }
+      if (stderrLineBuf.trim()) {
+        writeEvent({
+          type: "event",
+          source: "stderr",
+          payload: stderrLineBuf.trim(),
+        });
+      }
+
+      if (signalName === "SIGTERM" && signal && signal.aborted) {
+        writeEvent({ type: "aborted", message: "Client disconnected" });
+        resolve({ code, signal: signalName });
+        return;
+      }
+
+      if (code === 0) {
+        writeEvent({ type: "done", code: 0, signal: signalName });
+        resolve({ code: 0, signal: signalName });
+        return;
+      }
+
+      const msg =
+        stderrLineBuf.trim() ||
+        (code != null ? `Process exited with code ${code}` : "Process failed");
+      writeEvent({
+        type: "error",
+        code,
+        signal: signalName,
+        message: msg,
+      });
+      resolve({ code, signal: signalName });
+    });
+  });
 }
 
 app.get("/health", (req, res) => {
@@ -166,20 +286,29 @@ app.get("/tools", async (req, res) => {
   }
 });
 
-app.post("/run", async (req, res) => {
-  const body = req.body || {};
-  const { tool, prompt, cwd } = body;
+function validateRunBody(body) {
+  const { tool, prompt, cwd } = body || {};
   if (!tool || typeof prompt !== "string") {
-    return res.status(400).json({ error: "Missing tool or prompt" });
+    return { error: "Missing tool or prompt" };
   }
-
   if (tool === "cursor") {
-    return res.status(400).json({
+    return {
       error:
         "The Cursor CLI only opens the editor; it cannot run AI prompts from the bridge. Use tool \"codex\" or \"claude\".",
-    });
+    };
   }
+  if (tool !== "codex" && tool !== "claude") {
+    return { error: "Unsupported tool" };
+  }
+  return { tool, prompt, cwd };
+}
 
+app.post("/run", async (req, res) => {
+  const parsed = validateRunBody(req.body);
+  if (parsed.error) {
+    return res.status(400).json({ error: parsed.error });
+  }
+  const { tool, prompt, cwd } = parsed;
   const command = buildRunCommand(tool, prompt, cwd);
   if (!command) {
     return res.status(400).json({ error: "Unsupported tool" });
@@ -193,6 +322,66 @@ app.post("/run", async (req, res) => {
       success: false,
       error: error && error.message ? error.message : String(error),
     });
+  }
+});
+
+/**
+ * NDJSON stream: one JSON object per line (Content-Type application/x-ndjson).
+ * Read with fetch() + response.body.getReader() or axios onDownloadProgress.
+ *
+ * Events:
+ * - { type: "event", source: "stdout"|"stderr", payload } — Codex/Claude structured or raw lines
+ * - { type: "done", code: 0, signal }
+ * - { type: "error", code, signal, message } — process exited non-zero (stream still ends cleanly)
+ * - { type: "aborted", message } — client disconnected (AbortSignal)
+ */
+app.post("/run/stream", async (req, res) => {
+  const parsed = validateRunBody(req.body);
+  if (parsed.error) {
+    return res.status(400).json({ error: parsed.error });
+  }
+  const { tool, prompt, cwd } = parsed;
+  const command = buildRunCommand(tool, prompt, cwd, "stream");
+  if (!command) {
+    return res.status(400).json({ error: "Unsupported tool" });
+  }
+
+  res.status(200);
+  res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+
+  const writeEvent = (obj) => {
+    res.write(`${JSON.stringify(obj)}\n`);
+    if (typeof res.flush === "function") {
+      res.flush();
+    }
+  };
+
+  const ac = new AbortController();
+  let streamEnded = false;
+  const onClientGone = () => {
+    if (!streamEnded) ac.abort();
+  };
+  req.on("aborted", onClientGone);
+  res.on("close", onClientGone);
+
+  try {
+    await runShellCommandStreaming(command, cwd, writeEvent, {
+      signal: ac.signal,
+    });
+  } catch (err) {
+    writeEvent({
+      type: "error",
+      message: err && err.message ? err.message : String(err),
+      fatal: true,
+    });
+  } finally {
+    streamEnded = true;
+    req.off("aborted", onClientGone);
+    res.off("close", onClientGone);
+    res.end();
   }
 });
 
